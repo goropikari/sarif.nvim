@@ -39,6 +39,7 @@
 ---@class SarifModule
 ---@field namespace integer
 ---@field config SarifConfig
+---@field enabled boolean
 ---@field load fun(target: string|integer)
 ---@field setup fun(opts: SarifSetupOpts?)
 
@@ -46,6 +47,7 @@
 local M = {}
 
 M.namespace = vim.api.nvim_create_namespace('sarif_diagnostics')
+M.enabled = true
 
 ---@type SarifConfig
 M.config = {
@@ -144,23 +146,13 @@ local function severity_for(level)
   return severity_map[level] or vim.diagnostic.severity.INFO
 end
 
----@param target string|integer
-function M.load(target)
-  ---@type string?, string?
-  local content, source_name = get_source_content(target)
-  if not content or content == '' then
-    vim.schedule(function()
-      vim.notify('SARIF file not found or empty: ' .. tostring(source_name or target), vim.log.levels.WARN)
-    end)
-    return
-  end
-
+---@param content string
+---@param source_name string?
+---@return table<string, vim.Diagnostic[]>?
+local function diagnostics_from_sarif(content, source_name)
   local ok, data = pcall(vim.json.decode, content)
   if not ok or type(data) ~= 'table' or type(data.runs) ~= 'table' then
-    vim.schedule(function()
-      vim.notify('Failed to parse SARIF JSON: ' .. tostring(source_name or target), vim.log.levels.ERROR)
-    end)
-    return
+    return nil
   end
 
   ---@cast data SarifDocument
@@ -202,6 +194,11 @@ function M.load(target)
     end
   end
 
+  return diagnostics_by_file
+end
+
+---@param diagnostics_by_file table<string, vim.Diagnostic[]>
+local function publish_diagnostics(diagnostics_by_file)
   vim.diagnostic.reset(M.namespace)
 
   for filepath, diags in pairs(diagnostics_by_file) do
@@ -210,9 +207,79 @@ function M.load(target)
   end
 end
 
+---@param enabled boolean
+local function set_diagnostics_enabled(enabled)
+  M.enabled = enabled
+  vim.diagnostic.enable(enabled, { namespace = M.namespace })
+end
+
+---@param cwd string
+---@param patterns string[]
+local function load_sarif_files_in_cwd(cwd, patterns)
+  local diagnostics_by_file = {}
+  local loaded = false
+
+  local files = {}
+  for _, pattern in ipairs(patterns) do
+    for _, path in ipairs(vim.fn.globpath(cwd, pattern, false, true)) do
+      files[path] = true
+    end
+  end
+
+  local sorted_files = vim.tbl_keys(files)
+  table.sort(sorted_files)
+
+  for _, path in ipairs(sorted_files) do
+    local content = read_file(path)
+    if content and content ~= '' then
+      local file_diagnostics = diagnostics_from_sarif(content, path)
+      if file_diagnostics then
+        loaded = true
+        for filepath, diags in pairs(file_diagnostics) do
+          diagnostics_by_file[filepath] = diagnostics_by_file[filepath] or {}
+          vim.list_extend(diagnostics_by_file[filepath], diags)
+        end
+      else
+        vim.schedule(function()
+          vim.notify('Failed to parse SARIF JSON: ' .. path, vim.log.levels.ERROR)
+        end)
+      end
+    end
+  end
+
+  if loaded then
+    publish_diagnostics(diagnostics_by_file)
+  end
+end
+
+---@param target string|integer
+function M.load(target)
+  ---@type string?, string?
+  local content, source_name = get_source_content(target)
+  if not content or content == '' then
+    vim.schedule(function()
+      vim.notify('SARIF file not found or empty: ' .. tostring(source_name or target), vim.log.levels.WARN)
+    end)
+    return
+  end
+
+  local diagnostics_by_file = diagnostics_from_sarif(content, source_name)
+  if not diagnostics_by_file then
+    vim.schedule(function()
+      vim.notify('Failed to parse SARIF JSON: ' .. tostring(source_name or target), vim.log.levels.ERROR)
+    end)
+    return
+  end
+
+  publish_diagnostics(diagnostics_by_file)
+end
+
 ---@param opts SarifSetupOpts?
 function M.setup(opts)
   M.config = vim.tbl_deep_extend('force', M.config, opts or {})
+
+  load_sarif_files_in_cwd(vim.fn.getcwd(), M.config.patterns)
+  set_diagnostics_enabled(M.enabled)
 
   local group = vim.api.nvim_create_augroup('SarifDiagnostics', { clear = true })
 
@@ -226,18 +293,32 @@ function M.setup(opts)
     })
   end
 
-  -- vim.api.nvim_create_user_command('LoadSarif', function(params)
-  --   if params.args ~= '' then
-  --     M.load(params.args)
-  --     return
-  --   end
-  --
-  --   M.load(vim.api.nvim_get_current_buf())
-  -- end, {
-  --   nargs = '?',
-  --   complete = 'file',
-  --   desc = 'Load SARIF diagnostics into Neovim',
-  -- })
+  vim.api.nvim_create_user_command('SarifDiagnostics', function(params)
+    local action = params.args ~= '' and params.args or 'toggle'
+
+    if action == 'on' then
+      set_diagnostics_enabled(true)
+      return
+    end
+
+    if action == 'off' then
+      set_diagnostics_enabled(false)
+      return
+    end
+
+    if action == 'toggle' then
+      set_diagnostics_enabled(not M.enabled)
+      return
+    end
+
+    vim.notify('Usage: :SarifDiagnostics [on|off|toggle]', vim.log.levels.ERROR)
+  end, {
+    nargs = '?',
+    complete = function()
+      return { 'on', 'off', 'toggle' }
+    end,
+    desc = 'Toggle SARIF diagnostics visibility',
+  })
 end
 
 return M

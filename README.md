@@ -2,6 +2,7 @@
 
 `sarif.nvim` loads diagnostics from SARIF files and publishes them through Neovim's diagnostic API.
 It is useful when you want to inspect static analysis results directly inside the editor.
+When the plugin is enabled, it also scans the current working directory for `*.sarif` files and loads them automatically.
 
 ```lua
 require('sarif').setup()
@@ -21,8 +22,9 @@ require('sarif').setup()
 
 ## Usage
 
+On startup, the plugin loads any `*.sarif` files in the current working directory.
 Open a `*.sarif` file in Neovim and the plugin will load diagnostics from that file.
-You can also run `:LoadSarif` on the current buffer, or pass a SARIF file path to load it manually.
+Use `:SarifDiagnostics on`, `:SarifDiagnostics off`, or `:SarifDiagnostics toggle` to control visibility.
 
 ## Sample
 
