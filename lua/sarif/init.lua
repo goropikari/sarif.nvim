@@ -41,6 +41,7 @@
 ---@field config SarifConfig
 ---@field enabled boolean
 ---@field load fun(target: string|integer)
+---@field select fun()
 ---@field setup fun(opts: SarifSetupOpts?)
 
 ---@type SarifModule
@@ -53,6 +54,9 @@ M.enabled = true
 M.config = {
   patterns = { '*.sarif' },
 }
+
+---@type table<string, boolean>
+local active_files = {}
 
 ---@param path string
 ---@return string?
@@ -207,34 +211,42 @@ local function publish_diagnostics(diagnostics_by_file)
   end
 end
 
----@param enabled boolean
-local function set_diagnostics_enabled(enabled)
-  M.enabled = enabled
-  vim.diagnostic.enable(enabled, { namespace = M.namespace })
-end
-
 ---@param cwd string
 ---@param patterns string[]
-local function load_sarif_files_in_cwd(cwd, patterns)
-  local diagnostics_by_file = {}
-  local loaded = false
-
+---@param recursive boolean
+---@return string[]
+local function find_sarif_files(cwd, patterns, recursive)
   local files = {}
   for _, pattern in ipairs(patterns) do
-    for _, path in ipairs(vim.fn.globpath(cwd, pattern, false, true)) do
-      files[path] = true
+    local glob = recursive and vim.fs.joinpath('**', pattern) or pattern
+    for _, path in ipairs(vim.fn.globpath(cwd, glob, false, true)) do
+      local normalized = vim.fs.normalize(vim.fn.fnamemodify(path, ':p'))
+      files[normalized] = true
     end
   end
 
-  local sorted_files = vim.tbl_keys(files)
-  table.sort(sorted_files)
+  local result = vim.tbl_keys(files)
+  table.sort(result)
+  return result
+end
 
-  for _, path in ipairs(sorted_files) do
+---@param files string[]
+local function set_active_files(files)
+  active_files = {}
+  for _, path in ipairs(files) do
+    active_files[path] = true
+  end
+end
+
+---@param files string[]
+local function aggregate_sarif_files(files)
+  local diagnostics_by_file = {}
+
+  for _, path in ipairs(files) do
     local content = read_file(path)
     if content and content ~= '' then
       local file_diagnostics = diagnostics_from_sarif(content, path)
       if file_diagnostics then
-        loaded = true
         for filepath, diags in pairs(file_diagnostics) do
           diagnostics_by_file[filepath] = diagnostics_by_file[filepath] or {}
           vim.list_extend(diagnostics_by_file[filepath], diags)
@@ -247,9 +259,71 @@ local function load_sarif_files_in_cwd(cwd, patterns)
     end
   end
 
-  if loaded then
-    publish_diagnostics(diagnostics_by_file)
+  publish_diagnostics(diagnostics_by_file)
+end
+
+---@param enabled boolean
+local function set_diagnostics_enabled(enabled)
+  M.enabled = enabled
+  vim.diagnostic.enable(enabled, { namespace = M.namespace })
+end
+
+---@param cwd string
+---@param patterns string[]
+local function load_sarif_files_in_cwd(cwd, patterns)
+  local files = find_sarif_files(cwd, patterns, false)
+  set_active_files(files)
+  aggregate_sarif_files(files)
+end
+
+function M.select()
+  local snacks = rawget(_G, 'Snacks')
+  if not snacks or type(snacks.picker) ~= 'table' or type(snacks.picker.pick) ~= 'function' then
+    vim.notify('Snacks.nvim is required for :SarifDiagnostics select', vim.log.levels.WARN)
+    return
   end
+
+  local cwd = vim.fn.getcwd()
+  local files = find_sarif_files(cwd, M.config.patterns, true)
+  local items = {}
+  for _, path in ipairs(files) do
+    table.insert(items, {
+      text = path,
+      file = path,
+      selected = active_files[path] == true,
+    })
+  end
+
+  snacks.picker.pick({
+    title = 'SARIF files',
+    items = items,
+    on_show = function(picker)
+      local selected = {}
+      for _, item in ipairs(picker:items()) do
+        local path = item.file or item.text
+        if path and active_files[vim.fs.normalize(vim.fn.fnamemodify(path, ':p'))] then
+          table.insert(selected, item)
+        end
+      end
+      picker.list:set_selected(selected)
+    end,
+    confirm = function(picker)
+      local selected = picker:selected()
+      local selected_files = {}
+      for _, item in ipairs(selected or {}) do
+        local path = item.file or item.text
+        if path then
+          selected_files[vim.fs.normalize(vim.fn.fnamemodify(path, ':p'))] = true
+        end
+      end
+
+      local sorted_files = vim.tbl_keys(selected_files)
+      table.sort(sorted_files)
+      set_active_files(sorted_files)
+      picker:close()
+      aggregate_sarif_files(sorted_files)
+    end,
+  })
 end
 
 ---@param target string|integer
@@ -271,7 +345,12 @@ function M.load(target)
     return
   end
 
-  publish_diagnostics(diagnostics_by_file)
+  local path = source_name and vim.fs.normalize(vim.fn.fnamemodify(source_name, ':p')) or nil
+  if path and active_files[path] then
+    aggregate_sarif_files(vim.tbl_keys(active_files))
+  else
+    publish_diagnostics(diagnostics_by_file)
+  end
 end
 
 ---@param opts SarifSetupOpts?
@@ -283,15 +362,16 @@ function M.setup(opts)
 
   local group = vim.api.nvim_create_augroup('SarifDiagnostics', { clear = true })
 
-  for _, pattern in ipairs(M.config.patterns) do
-    vim.api.nvim_create_autocmd({ 'BufReadPost', 'BufWritePost' }, {
-      group = group,
-      pattern = pattern,
-      callback = function(args)
+  vim.api.nvim_create_autocmd({ 'BufReadPost', 'BufWritePost' }, {
+    group = group,
+    callback = function(args)
+      local path = vim.api.nvim_buf_get_name(args.buf)
+      path = path ~= '' and vim.fs.normalize(vim.fn.fnamemodify(path, ':p')) or nil
+      if path and active_files[path] then
         M.load(args.buf)
-      end,
-    })
-  end
+      end
+    end,
+  })
 
   vim.api.nvim_create_user_command('SarifDiagnostics', function(params)
     local action = params.args ~= '' and params.args or 'toggle'
@@ -311,11 +391,17 @@ function M.setup(opts)
       return
     end
 
-    vim.notify('Usage: :SarifDiagnostics [on|off|toggle]', vim.log.levels.ERROR)
+    if action == 'select' then
+      M.select()
+      return
+    end
+
+    vim.notify('Usage: :SarifDiagnostics [on|off|toggle|select]', vim.log.levels.ERROR)
   end, {
     nargs = '?',
+    force = true,
     complete = function()
-      return { 'on', 'off', 'toggle' }
+      return { 'on', 'off', 'toggle', 'select' }
     end,
     desc = 'Toggle SARIF diagnostics visibility',
   })
