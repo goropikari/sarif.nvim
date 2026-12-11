@@ -109,7 +109,7 @@ local function resolve_path(uri, base_dir)
 
   local path = uri
   if path:match('^file://') then
-    path = vim.uri_to_fname(path)
+    path = vim.uri.to_fname(path)
   elseif path:match('^%a[%w+%.%-]*://') then
     return nil
   end
